@@ -8,11 +8,15 @@ Source data and archived group estimates remain read-only.
 """
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
-from pathlib import Path
+import platform
 import subprocess
 import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 
 def parse_cli(argv=None):
@@ -36,12 +40,12 @@ def ensure_dependencies(install=False):
                 'xgboost':'xgboost>=2,<4'}
     missing = [req for module,req in packages.items() if importlib.util.find_spec(module) is None]
     if missing and install:
-        subprocess.check_call([sys.executable, '-m', 'pip', 'install', *missing])
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-r',str(Path(__file__).resolve().parents[1]/'requirements.txt')])
     elif missing:
         print('Python interpreter:', sys.executable)
         print('Missing packages:', ', '.join(missing))
         print('Run this file with --install-deps, or install using this interpreter:')
-        print(subprocess.list2cmdline([sys.executable, '-m', 'pip', 'install', *missing]))
+        print('python -m pip install -r requirements.txt')
         raise SystemExit(1)
     # Version gate for preprocessing APIs; never silently change installed packages.
     from importlib.metadata import version
@@ -161,7 +165,8 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
     hba = pd.to_numeric(df.hba1c_percent, errors='raise')
     exclude('hba1c_missing_or_invalid', ~np.isfinite(hba) | hba.le(0))
     y = pd.to_numeric(df[target], errors='raise')
-    exclude('outcome_missing', y.isna())
+    if y[alive].isna().any():
+        raise ValueError('Missing outcome despite available HbA1c. Check verified input.')
     w = pd.to_numeric(df[weight], errors='raise')
     exclude('weight_missing_nonpositive_or_invalid', ~np.isfinite(w) | w.le(0))
     exclude('survey_design_missing', df[['survey_strata','survey_psu']].isna().any(axis=1))
@@ -211,25 +216,18 @@ WEIGHT_COLUMN = "WTPH2YR"                    # 必须存在且为有效正数
 EXTRA_DROP_COLUMNS = []                      # 如有其他泄露变量，在这里添加列名
 # =====================================================================
 
-from types import SimpleNamespace
-import importlib.metadata
-import json
-import hashlib
-from datetime import datetime
-from pathlib import Path
-import warnings
-import platform
-
 REPO_ROOT = SCRIPT_DIRECTORY.parent
 
-import numpy as np
-import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (average_precision_score, roc_auc_score,
-                             precision_recall_curve, confusion_matrix)
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    precision_recall_curve,
+    roc_auc_score,
+)
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -533,6 +531,8 @@ def main():
             import xgboost  # noqa: F401
         except ImportError as exc:
             raise SystemExit('缺少 xgboost：先运行 python -m pip install xgboost；或将顶部 MODELS 改为 ["lr", "rf"]。') from exc
+    if args.legacy_splits and importlib.metadata.version("scikit-learn") != "1.7.2":
+        raise ValueError("Legacy split reproduction requires scikit-learn 1.7.2")
     if args.quick:
         args.outer_folds, args.inner_folds = 2, 2
     if min(args.outer_folds, args.inner_folds) < 2:
@@ -594,6 +594,10 @@ def main():
         pd.DataFrame(rows).to_csv(out / 'fold_metrics.csv', index=False)
     result = pd.DataFrame(rows)
     oof = pd.concat(predictions, ignore_index=True)
+    if (len(oof) != len(y)*len(args.models)
+            or oof.duplicated(['participant_id','combination']).any()
+            or not oof.groupby('psu_group').fold.nunique().eq(1).all()):
+        raise ValueError('Incomplete or overlapping outer validation')
     oof.to_csv(out / 'oof_predictions.csv', index=False)
     keys = ['AP', 'ROC_AUC', 'sensitivity', 'specificity', 'precision', 'F1', 'Brier', 'Brier_reference', 'Brier_skill']
     summary = result.groupby('combination')[keys].agg(['mean', 'std'])
@@ -618,7 +622,7 @@ def main():
         '外层排名仅作描述；最高分模型并没有获得独立的最终验证，小差异不代表显著胜出。\n'
         '阈值仅使用内层OOF确定；外层敏感度不保证达到80%。AP为average precision。\n'
         'Brier_reference为各外层训练集加权患病率常数预测的测试Brier；Brier_skill=1-Brier/Brier_reference，接近0表示改善有限。\n'
-        '全队列患病率p的p(1-p)仅是描述性基线，不用于拟合测试参考预测。\n'
+        '全队列筛查阳性比例p的p(1-p)仅是描述性基线，不用于拟合测试参考预测。\n'
         'PSU分组CV不是完整设计型推断；没有设计型CI或外部验证。\n'
         '关键字段已核对上传原XPT；不代表所有用药或妊娠状态都可获知；详见审计。\n'
         'Aim 2关联分析由aim2_survey_analysis.R执行；本脚本不执行SHAP或最终部署模型训练。\n'

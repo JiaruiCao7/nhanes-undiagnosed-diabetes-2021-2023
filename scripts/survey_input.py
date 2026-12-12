@@ -4,8 +4,13 @@ import sys
 from pathlib import Path
 
 import pandas as pd
-from nhanes_hba1c_pycharm import build_cohort
-from source_audit import design_frame, read_modules
+
+if __package__:
+    from .nhanes_hba1c_pycharm import build_cohort
+    from .source_audit import design_frame, read_modules
+else:
+    from nhanes_hba1c_pycharm import build_cohort
+    from source_audit import design_frame, read_modules
 
 
 def prepare(csv, manifest, output):
@@ -13,11 +18,14 @@ def prepare(csv, manifest, output):
     if ids.participant_id.duplicated().any() or not ids.included.isin([0, 1]).all():
         raise ValueError("Invalid manifest")
     raw_dir = Path(csv).parent / "raw"
+
+    def key(d):
+        return d.set_index("participant_id").included.astype(int).sort_index()
+
     for sensitivity in (False, True):
         _, _, expected, _ = build_cohort(
             csv, raw_dir=raw_dir, routing_sensitivity=sensitivity
         )
-        key = lambda d: d.set_index("participant_id").included.astype(int).sort_index()
         if key(ids).equals(key(expected)):
             break
     else:

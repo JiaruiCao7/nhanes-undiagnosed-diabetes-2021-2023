@@ -15,7 +15,9 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements.txt pytest
+      - run: python -m pytest -q
       - run: python scripts/nhanes_hba1c_pycharm.py --output /tmp/aim1
+      - run: PYTHONPATH=. python tests/check_run.py /tmp/aim1/*
       - run: sudo apt-get update -qq && sudo apt-get install --no-install-recommends -y r-base-core r-cran-survey
       - name: Run survey analysis on the fresh manifest and verify results
         run: |

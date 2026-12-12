@@ -80,7 +80,7 @@ def main():
         for seed in seeds:
             result = run(seed, mode == "routing")
             rows.append(result.assign(cohort=mode, seed=seed))
-    rows.append(run(2026,False,True).assign(cohort="legacy_split",seed=2026))
+    rows.append(run(2026, False, True).assign(cohort="legacy_split", seed=2026))
     pd.concat(rows).to_csv(DEST / "repeat.csv", float_format="%.10g", index=False)
 
 
