@@ -15,7 +15,8 @@ script_dir <- function() {
 HERE <- script_dir()
 REPO_ROOT <- normalizePath(file.path(HERE, ".."), winslash = "/", mustWork = TRUE)
 args <- commandArgs(trailingOnly = TRUE)
-RES <- if (length(args) >= 1) args[1] else "results/aim2"
+if (length(args) < 1) stop("Provide the output directory of the Aim 2 run.")
+RES <- args[1]
 RES <- chartr("\\", "/", path.expand(RES))
 if (!grepl("^([A-Za-z]:/|/)", RES)) RES <- file.path(REPO_ROOT, RES)
 if (!file.exists(file.path(RES, "prevalence_by_group.csv")))
@@ -73,10 +74,10 @@ text(overall, -1.2, sprintf("Overall %.1f%%", overall), col = MUTED, cex = 0.75,
 segments(pts$lcl, pts$y, pts$ucl, pts$y, col = BLUE, lwd = 2.5)
 points(pts$pct, pts$y, pch = 21, bg = BLUE, col = "white", cex = 1.4, lwd = 1.5)
 axis(1, at = 0:xmax, col = GRID, col.ticks = GRID, cex.axis = 0.85)
-mtext("Weighted % with undiagnosed diabetes (95% CI)", side = 1, line = 2.8, col = INK, cex = 0.85)
+mtext("Weighted % with HbA1c ≥ 6.5% (95% CI)", side = 1, line = 2.8, col = INK, cex = 0.85)
 mtext(rowsA$label, side = 2, at = rowsA$y, las = 1, line = 0.5, adj = 1, col = INK,
       font = ifelse(rowsA$head, 2, 1), cex = 0.85)
-mtext("A   Prevalence by group", side = 3, line = 1.2, adj = 0, font = 2, col = INK)
+mtext("A   Screen-positive proportion", side = 3, line = 1.2, adj = 0, font = 2, col = INK)
 
 
 par(mar = c(4.5, 12.5, 3, 7))

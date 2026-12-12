@@ -3,7 +3,7 @@
 # Missing insurance remains NA; regression excludes these records.
 # The summary p column contains Rao-Scott tests, not regression coefficient tests.
 if (!requireNamespace("survey", quietly = TRUE))
-  install.packages("survey", repos = "https://cloud.r-project.org")
+  stop("Install the R survey package before running this script.")
 library(survey)
 options(survey.lonely.psu = "adjust")
 
@@ -33,32 +33,30 @@ MEMBERSHIP <- resolve_path(if (length(args) >= 1) args[1] else "results/aim1/coh
 DATA <- resolve_path(if (length(args) >= 2) args[2] else "data/nhanes_diabetes_2021_2023_verified.csv")
 OUT_BASE <- resolve_path(if (length(args) >= 3) args[3] else "results/aim2/runs")
 if (!file.exists(DATA) || !file.exists(MEMBERSHIP)) stop("Analysis data or cohort manifest not found.")
-d <- read.csv(DATA)
-m <- read.csv(MEMBERSHIP)
-if (!all(c("participant_id", "included") %in% names(m))) stop("Invalid cohort manifest.")
-if (anyNA(d$participant_id) || anyDuplicated(d$participant_id) ||
-    anyNA(m$participant_id) || anyDuplicated(m$participant_id) ||
-    !setequal(d$participant_id, m$participant_id)) stop("Data/manifest participant IDs differ.")
-if (anyNA(m$included) || !all(m$included %in% c(0, 1))) stop("Invalid inclusion flags.")
-if (!"WTPH2YR" %in% names(d) || anyNA(d$WTPH2YR) ||
-    any(!is.finite(d$WTPH2YR)) || any(d$WTPH2YR <= 0)) stop("Invalid WTPH2YR weights.")
+# The archived merge has already dropped non-domain participants.
+# Restore all positive-weight GHB records before the survey subset.
+bridge <- tempfile(fileext = ".csv")
+python <- Sys.getenv("NHANES_PYTHON", unset = "python")
+status <- system2(python, shQuote(c(file.path(HERE, "survey_input.py"), DATA, MEMBERSHIP, bridge)))
+if (status != 0L || !file.exists(bridge)) stop("Source or cohort verification failed.")
+d <- read.csv(bridge)
+unlink(bridge)
+d$in_cohort <- d$in_cohort == 1
+stopifnot(nrow(d) == 6750, all(d$WTPH2YR > 0), !anyNA(d$diabetes_undiagnosed[d$in_cohort]))
 dir.create(OUT_BASE, recursive = TRUE, showWarnings = FALSE)
 OUT <- tempfile(pattern = paste0(format(Sys.time(), "%Y%m%d_%H%M%S"), "_"), tmpdir = OUT_BASE)
 if (!dir.create(OUT)) stop("Cannot create results directory.")
 
-d$in_cohort <- d$participant_id %in% m$participant_id[m$included == 1]
-cat("分析人群：", sum(d$in_cohort), "人，未诊断糖尿病", sum(d$diabetes_undiagnosed[d$in_cohort]),
-    "例（应为 5026 人、126 例）\n")
-
-
+cat("Cohort", unique(d$cohort), "n", sum(d$in_cohort), "screen positive",
+    sum(d$diabetes_undiagnosed[d$in_cohort]), "\n")
 d$y <- d$diabetes_undiagnosed
 d$age3 <- cut(d$age_years, c(-Inf, 39, 59, Inf), labels = c("18-39", "40-59", ">=60"))
 d$sex2 <- factor(d$sex, levels = c("female", "male"), labels = c("Female", "Male"))
 d$insured <- factor(ifelse(d$has_health_insurance == 1, "Insured", "Uninsured"),
-                    levels = c("Insured", "Uninsured"))           
+                    levels = c("Insured", "Uninsured"))
 r <- d$family_income_poverty_ratio
 d$income3 <- factor(ifelse(is.na(r), "Not reported", ifelse(r >= 2, ">=2", "<2")),
-                    levels = c(">=2", "<2", "Not reported")) 
+                    levels = c(">=2", "<2", "Not reported"))
 
 
 des <- svydesign(ids = ~survey_psu, strata = ~survey_strata, weights = ~WTPH2YR,
@@ -76,7 +74,7 @@ prev <- prev_row(sub, "Overall", "All")
 for (v in names(vars)) {
   x <- vars[[v]]
   for (lv in levels(d[[x]])) {
-    s <- subset(sub, get(x) == lv)
+    s <- sub[which(sub$variables[[x]] == lv), ]
     prev <- rbind(prev, prev_row(s, v, lv))
   }
 }
@@ -86,8 +84,9 @@ prev$`Weighted % (95% CI)` <- sprintf("%.1f (%.1f-%.1f)", prev$pct, prev$lcl, pr
 rs <- data.frame()
 for (v in names(vars)) {
   x <- vars[[v]]
-  s <- subset(sub, !is.na(get(x)) & get(x) != "Not reported")
-  s$variables[[x]] <- droplevels(s$variables[[x]])               
+  values <- sub$variables[[x]]
+  s <- sub[which(!is.na(values) & values != "Not reported"), ]
+  s$variables[[x]] <- droplevels(s$variables[[x]])
   t <- svychisq(as.formula(paste("~y +", x)), s, statistic = "F")
   rs <- rbind(rs, data.frame(Characteristic = v, p_RaoScott = unname(t$p.value)))
 }
@@ -124,5 +123,11 @@ write.csv(prev, file.path(OUT, "prevalence_by_group.csv"), row.names = FALSE)
 write.csv(rs,   file.path(OUT, "rao_scott_tests.csv"),     row.names = FALSE)
 write.csv(reg,  file.path(OUT, "regression_model.csv"),    row.names = FALSE)
 write.csv(tab,  file.path(OUT, "Table_Aim2_final.csv"),    row.names = FALSE)
+write.csv(data.frame(cohort = unique(d$cohort), design_n = nrow(d),
+          design_df = degf(des), analysis_n = nrow(sub$variables),
+          regression_n = nrow(reg_des$variables), regression_df = fit$df.residual,
+          survey_version = as.character(packageVersion("survey"))),
+          file.path(OUT, "design.csv"), row.names = FALSE)
+capture.output(sessionInfo(), file = file.path(OUT, "sessionInfo.txt"))
 print(tab, row.names = FALSE)
 cat("\n已保存到：", OUT, "\n")

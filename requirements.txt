@@ -1,6 +1,8 @@
-# Versions recorded with the saved November 2 Aim 1 run (Python 3.14.0).
+# Python 3.12. Keep the original model versions and use CPU wheels on Linux x86-64.
 numpy==2.3.4
 pandas==2.3.3
 scikit-learn==1.7.2
 matplotlib==3.10.7
-xgboost==3.4.1
+xgboost-cpu==3.4.1; sys_platform == "linux" and platform_machine == "x86_64"
+xgboost==3.4.1; sys_platform != "linux" or platform_machine != "x86_64"
+scipy==1.16.3

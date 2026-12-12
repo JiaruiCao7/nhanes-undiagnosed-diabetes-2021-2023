@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NHANES Aim 1: three-model comparison (Python 3.10+).
+"""Grouped nested validation for the NHANES HbA1c screening outcome.
 
-Run: python scripts/nhanes_hba1c_pycharm.py
-Install missing dependencies explicitly: add --install-deps.
-Use --quick only for a functional check, never for report results.
-Optional --csv, --raw-dir and --output paths are relative to the repository root.
-Defaults: data/nhanes_diabetes_2021_2023_verified.csv, data/raw/,
-and a new timestamped directory under results/aim1/.
-
-Adapted from the teammate's November 2 standalone nhanes.py. Model fitting,
-cohort rules, preprocessing, seeds and metrics are unchanged. Existing tracked
-data replace the standalone file's embedded copies; source inputs are read-only.
-Saved results retain their original audit metadata and recorded environment.
-Aim 2 is implemented separately in aim2_survey_analysis.R.
+The primary cohort preserves the group study's conservative exclusion.
+Use --routing-sensitivity to include documented DIQ160 nonresponse skips.
+Source data and archived group estimates remain read-only.
 """
 import argparse
 import hashlib
@@ -27,10 +18,12 @@ import sys
 def parse_cli(argv=None):
     parser = argparse.ArgumentParser(description='NHANES Aim 1 three-model analysis')
     parser.add_argument('--csv', help='Verified CSV; default data/nhanes_diabetes_2021_2023_verified.csv')
-    parser.add_argument('--raw-dir', help='DIQ_L.XPT/GHB_L.XPT/DEMO_L.XPT folder for external CSV')
+    parser.add_argument('--raw-dir', help='Folder with the nine required NHANES modules')
     parser.add_argument('--output', help='Output parent directory; default results/aim1')
     parser.add_argument('--quick', action='store_true', help='2x2 folds for debugging, NOT report results')
     parser.add_argument('--install-deps', action='store_true', help='Install missing packages with pip')
+    parser.add_argument('--routing-sensitivity', action='store_true')
+    parser.add_argument('--seed',type=int,default=2026)
     return parser.parse_args(argv)
 
 
@@ -65,17 +58,14 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 
 
 
-"""Single eligibility definition shared by all analyses; input files are read-only.
-Official rules: DIQ_L DIQ159/DIQ065 and DEMO_L RIDEXPRG.
-Only key outcome/eligibility/weight/design fields are reconciled to supplied raw XPTs.
-This is not an independent audit of all predictor derivations or clinical treatment.
-"""
-from pathlib import Path
-import hashlib
+if __package__:
+    from .source_audit import read_modules, verify_predictors
+else:
+    from source_audit import read_modules, verify_predictors
 import numpy as np
 import pandas as pd
 
-RULE_VERSION = 'unified_hba1c_v2'
+RULE_VERSION = 'audited_hba1c_v3'
 SOURCES = {
     'diabetes_questionnaire': 'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2021/DataFiles/DIQ_L.htm',
     'demographics': 'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2021/DataFiles/DEMO_L.htm',
@@ -87,7 +77,7 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_dir=None):
+def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_dir=None, routing_sensitivity=False):
     """Return cohort, ordered flow, full input ID manifest, and audit.
 
     DIQ010 2/3 retained, 1 excluded; 7/9/missing excluded.
@@ -95,7 +85,7 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
     DIQ050 NA in non-diagnosed respondents is an official structural skip, not 'no'.
     DIQ070 expected for DIQ010=3 or DIQ160=1; require response 2 to retain.
     DIQ070 NA retained only if DIQ010=2 and DIQ160=2.
-    Remaining DIQ160-unknown/unexplained pill NA excluded conservatively.
+    DIQ160 7/9 also skip DIQ070 by design. Primary excludes them by choice.
     Exclude RIDEXPRG=1 and unknown pregnancy within public-release females age20-44.
     Outside that public-release range retain NA, without certifying nonpregnancy.
     No predictor-based complete-case exclusions; training folds handle predictor NA.
@@ -110,20 +100,14 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
         raise ValueError('HbA1c analysis requires WTPH2YR.')
     if df.participant_id.isna().any() or df.participant_id.duplicated().any():
         raise ValueError('Input participant IDs must be complete and unique.')
-    raw_paths = {n: (Path(raw_dir) if raw_dir else csv_path.parent / 'raw') / f'{n}.XPT' for n in ['DIQ_L','GHB_L','DEMO_L']}
+    folder = Path(raw_dir) if raw_dir else csv_path.parent / 'raw'
+    sources = read_modules(folder)
+    checks, upstream = verify_predictors(df,sources)
     hashes = {str(csv_path.resolve()): sha256(csv_path)}
     raw = {}
-    for name, path in raw_paths.items():
-        if not path.is_file():
-            raise FileNotFoundError(f'Required raw file: {path}')
-        hashes[str(path.resolve())] = sha256(path)
-        source = pd.read_sas(path, format='xport')
-        if source.SEQN.duplicated().any():
-            raise ValueError(f'Duplicate SEQN in {name}')
-        if not df.participant_id.isin(source.SEQN).all():
-            raise ValueError(f'Unmatched input IDs in {name}')
-        raw[name] = source.set_index('SEQN').reindex(df.participant_id).reset_index(drop=True)
-    checks = {}
+    for name, source in sources.items():
+        hashes[str((folder / f'{name}.XPT').resolve())] = sha256(folder / f'{name}.XPT')
+        raw[name] = source.reindex(df.participant_id).reset_index(drop=True)
     mapping = {
         'diq010_doctor_told_diabetes': ('DIQ_L','DIQ010'),
         'diq050_taking_insulin': ('DIQ_L','DIQ050'),
@@ -132,7 +116,7 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
         'age_years': ('DEMO_L','RIDAGEYR'), 'survey_strata': ('DEMO_L','SDMVSTRA'),
         'survey_psu': ('DEMO_L','SDMVPSU')}
     for col, (file, field) in mapping.items():
-        ok = np.isclose(pd.to_numeric(df[col], errors='raise'), raw[file][field], equal_nan=True)
+        ok = np.isclose(pd.to_numeric(df[col], errors='raise'), raw[file][field], rtol=1e-10, atol=1e-9, equal_nan=True)
         checks[col] = int((~ok).sum())
         if not ok.all():
             raise ValueError(f'{col}: {checks[col]} records differ from raw {field}; stop, no repair.')
@@ -167,7 +151,9 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
     exclude('medication_refused_or_unknown', insulin.isin([7,9]) | pills.isin([7,9]))
     expected_pills = q.eq(3) | pre.eq(1)
     exclude('missing_pills_when_expected', expected_pills & pills.isna())
-    structural_pills_skip = q.eq(2) & pre.eq(2) & pills.isna()
+    structural_pills_skip = q.eq(2) & pre.isin([2,7,9]) & pills.isna()
+    if not routing_sensitivity:
+        exclude('conservative_diq160_nonresponse', structural_pills_skip & pre.isin([7,9]))
     exclude('unresolved_pills_skip', pills.isna() & ~expected_pills & ~structural_pills_skip)
     exclude('known_pregnancy', preg.eq(1))
     exclude('pregnancy_unknown_in_release_group', release_eligible & ~preg.isin([1,2]))
@@ -192,7 +178,8 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
     cohort['eligibility_diq160'] = pre[alive].to_numpy()
     cohort['eligibility_pregnancy_raw'] = preg[alive].to_numpy()
     audit = {
-        'rule_version':RULE_VERSION, 'input_rows':len(df), 'analysis_rows':len(cohort),
+        'rule_version':RULE_VERSION, 'routing_sensitivity':routing_sensitivity,
+        'upstream_counts':upstream, 'input_rows':len(df), 'analysis_rows':len(cohort),
         'positive':int(y[alive].sum()), 'negative':int((y[alive]==0).sum()),
         'unweighted_prevalence':float(y[alive].mean()),
         'weighted_prevalence':float(np.average(y[alive],weights=w[alive])),
@@ -204,7 +191,7 @@ def build_cohort(csv_path, target='diabetes_undiagnosed', weight='WTPH2YR', raw_
         'borderline_diagnosis_retained_n':int((alive & q.eq(3)).sum()),
         'membership_sha256':hashlib.sha256(','.join(map(str,sorted(cohort.participant_id.astype(int)))).encode()).hexdigest(),
         'source_file_sha256':hashes, 'official_codebooks':SOURCES,
-        'source_scope':'Key eligibility/outcome/weight/design fields reconciled to supplied raw XPT files. Predictor derivations and file authenticity not independently audited.',
+        'source_scope':'All nine predictors, cohort IDs, outcome and survey fields checked against nine supplied XPTs. File authenticity not independently verified.',
         'medication_limit':'Insulin not asked without diagnosed diabetes; structural skips do not establish absence of all treatment. Oral-agent question does not cover every glucose-lowering drug.',
         'pregnancy_limit':'Excludes known pregnancy and unknown status in public-release females20-44; outside-release missing values retained, pregnancy cannot be ruled out.',
         'no_source_rows_or_labels_overwritten':True,
@@ -297,14 +284,14 @@ def settings_to_args():
                            target=TARGET_COLUMN, weight_col=WEIGHT_COLUMN,
                            models=list(MODELS), outer_folds=OUTER_FOLDS,
                            inner_folds=INNER_FOLDS, recall_target=RECALL_TARGET,
-                           seed=RANDOM_SEED, jobs=N_JOBS, quick=CLI.quick or QUICK_RUN,
+                           seed=CLI.seed, routing_sensitivity=CLI.routing_sensitivity, jobs=N_JOBS, quick=CLI.quick or QUICK_RUN,
                            extra_drop=list(EXTRA_DROP_COLUMNS))
 
 
 def load_data(args):
     # 输入文件只读；保留哈希值，以便运行后核实没有被修改。
     source_hash = hashlib.sha256(Path(args.csv).read_bytes()).hexdigest()
-    df, flow, membership, cohort_audit = build_cohort(args.csv, args.target, args.weight_col, args.raw_dir)
+    df, flow, membership, cohort_audit = build_cohort(args.csv, args.target, args.weight_col, args.raw_dir, args.routing_sensitivity)
     y = df[args.target].to_numpy(dtype=int)
     w = df[args.weight_col].to_numpy(dtype=float)
     if set(np.unique(y)) != {0, 1}:
@@ -354,7 +341,7 @@ def load_data(args):
                  no_labels_or_source_rows_written=True,
                  path_base='repository_root',
                  options={**vars(args), 'csv': recorded_path(args.csv),
-                          'out': recorded_path(args.out)},
+                          'out': recorded_path(args.out), 'raw_dir':recorded_path(args.raw_dir)},
                  versions={m:importlib.metadata.version(m) for m in
                     ['numpy','pandas','scikit-learn','matplotlib']})
     return df, X, y, w, groups, cats, audit, flow, membership
@@ -368,7 +355,8 @@ def make_splits(y, groups, n, seed):
     for tr, te in splits:
         if len(np.unique(y[tr])) < 2 or len(np.unique(y[te])) < 2:
             raise ValueError('某折只有一个类别，请减少折数并检查 PSU 的阳性分布。')
-        assert not set(groups[tr]) & set(groups[te])
+        if set(groups[tr]) & set(groups[te]):
+            raise ValueError('PSU overlap between folds')
     return splits
 
 
@@ -427,7 +415,8 @@ def tune(model, prepared, y, w, args, seed):
             oof[va] = p
             scores.append(average_precision_score(y[va], p, sample_weight=w[va]))
         score = float(np.mean(scores))
-        assert np.isfinite(oof).all()
+        if not np.isfinite(oof).all():
+            raise ValueError('Incomplete inner predictions')
         if best is None or score > best['inner_ap']:
             best = dict(config=config, inner_ap=score, oof=oof)
     return best
@@ -437,7 +426,9 @@ def threshold_at_recall(y, p, w, target):
     _, recall, thresholds = precision_recall_curve(y, p, sample_weight=w)
     valid = np.flatnonzero(recall[:-1] >= target)
     # 最大阈值：在内部OOF达到召回目标的阈值中，尽量减少预测阳性人数。
-    return float(thresholds[valid[-1]]) if len(valid) else 0.0
+    if not len(valid):
+        raise ValueError('No threshold meets the target')
+    return float(thresholds[valid[-1]])
 
 
 def metrics(y, p, w, predicted, reference_probability):
@@ -528,7 +519,8 @@ def main():
     audit['full_cohort_constant_risk_descriptive'] = float(np.average(y, weights=w))
     audit['full_cohort_constant_brier_descriptive'] = float(np.average(y, weights=w) * (1 - np.average(y, weights=w)))
     if 'xgb' in args.models:
-        audit['versions']['xgboost'] = importlib.metadata.version('xgboost')
+        dist = 'xgboost-cpu' if 'xgboost-cpu' in importlib.metadata.packages_distributions().get('xgboost', []) else 'xgboost'
+        audit['versions'][dist] = xgboost.__version__
     (out / 'requirements-analysis.txt').write_text('\n'.join(f'{k}=={v}' for k, v in audit['versions'].items()) + '\n', encoding='utf-8')
     export_cohort_tables(df, X, y, w, audit, out, flow, membership)
     (out / 'data_audit.json').write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -613,6 +605,8 @@ def main():
     (out / 'data_audit.json').write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'输入CSV未改变：{unchanged}')
     print(f'结果目录：{out.resolve()}')
+    if not unchanged:
+        raise RuntimeError('A source changed during analysis')
     return out, args.csv, args.quick
 
 
