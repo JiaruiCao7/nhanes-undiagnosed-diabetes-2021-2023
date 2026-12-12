@@ -19,6 +19,8 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install --no-install-recommends -y r-base-core r-cran-survey
       - name: Run survey analysis on the fresh manifest and verify results
         run: |
+          export NHANES_PYTHON="$(command -v python)"
+          export NHANES_PYTHON_LIBS="${LD_LIBRARY_PATH:-}"
           Rscript scripts/aim2_survey_analysis.R /tmp/aim1/*/cohort_membership.csv data/nhanes_diabetes_2021_2023_verified.csv /tmp/aim2
           Rscript tests/check_survey.R /tmp/aim2/*
           Rscript scripts/make_figure_aim2.R /tmp/aim2/*

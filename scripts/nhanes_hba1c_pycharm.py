@@ -22,6 +22,7 @@ def parse_cli(argv=None):
     parser.add_argument('--output', help='Output parent directory; default results/aim1')
     parser.add_argument('--quick', action='store_true', help='2x2 folds for debugging, NOT report results')
     parser.add_argument('--install-deps', action='store_true', help='Install missing packages with pip')
+    parser.add_argument('--legacy-splits',action='store_true',help='Historical sklearn 1.7.2 split for audit only')
     parser.add_argument('--routing-sensitivity', action='store_true')
     parser.add_argument('--seed',type=int,default=2026)
     return parser.parse_args(argv)
@@ -204,7 +205,6 @@ QUICK_RUN = False                            # True=快速检查；False=完整�
 OUTER_FOLDS = 5
 INNER_FOLDS = 3
 RECALL_TARGET = 0.80                          # 内部验证上的目标敏感度
-RANDOM_SEED = 2026
 N_JOBS = 2                                   # 并行线程数
 TARGET_COLUMN = "diabetes_undiagnosed"        # 使用新CSV中已重算的标签；代码只核对，不改写
 WEIGHT_COLUMN = "WTPH2YR"                    # 必须存在且为有效正数
@@ -234,7 +234,7 @@ from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-# 连续变量保留原量纲；性别二元编码，吸烟设never参考组。
+# 连续变量在各训练折内标准化；性别二元编码，吸烟设never参考组。
 NUMERIC_PREDICTORS = ['age_years', 'waist_to_height_ratio',
                       'avg_systolic_bp_mmhg', 'hdl_cholesterol_mg_dl',
                       'total_cholesterol_mg_dl', 'family_income_poverty_ratio',
@@ -254,7 +254,7 @@ CATEGORIES = {'age_group_brfss', 'education_code', 'income_poverty_category',
 # 避免同一信息的数值编码/文字标签重复进入模型。
 REDUNDANT = {'age_group_brfss', 'education_code', 'general_health_label',
              'bmi_category', 'income_poverty_category',
-             'pregnant'}   # 孕妇已整体排除，该列不再作为预测变量
+             'pregnant'}
 
 
 def recorded_path(path):
@@ -284,7 +284,7 @@ def settings_to_args():
                            target=TARGET_COLUMN, weight_col=WEIGHT_COLUMN,
                            models=list(MODELS), outer_folds=OUTER_FOLDS,
                            inner_folds=INNER_FOLDS, recall_target=RECALL_TARGET,
-                           seed=CLI.seed, routing_sensitivity=CLI.routing_sensitivity, jobs=N_JOBS, quick=CLI.quick or QUICK_RUN,
+                           seed=CLI.seed, legacy_splits=CLI.legacy_splits, routing_sensitivity=CLI.routing_sensitivity, jobs=N_JOBS, quick=CLI.quick or QUICK_RUN,
                            extra_drop=list(EXTRA_DROP_COLUMNS))
 
 
@@ -347,16 +347,44 @@ def load_data(args):
     return df, X, y, w, groups, cats, audit, flow, membership
 
 
-def make_splits(y, groups, n, seed):
-    if len(np.unique(groups)) < n:
-        raise ValueError('独立 PSU 数不足，请减少折数。')
-    cv = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=seed)
-    splits = list(cv.split(np.zeros(len(y)), y, groups))
+def make_splits(y, groups, n, seed, w=None, legacy=False):
+    """Allocate intact PSUs, balancing sample and event mass without fitting any model."""
+    y, groups = np.asarray(y), np.asarray(groups)
+    w = np.ones(len(y)) if w is None else np.asarray(w)
+    labels, idx = np.unique(groups, return_inverse=True)
+    if len(labels) < n or n < 2:
+        raise ValueError("Too few PSUs or folds")
+    if legacy:
+        cv = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=seed)
+        splits = list(cv.split(np.zeros(len(y)), y, groups))
+    else:
+        # Keep counts and labels indexed together. sklearn 1.7.2 shuffle=True
+        # permutes class counts alone (scikit-learn issue 32478).
+        mass = np.column_stack([np.bincount(idx, weights=v)
+                                for v in (np.ones(len(y)), y, w, w*y)])
+        if np.any(mass.sum(axis=0) <= 0):
+            raise ValueError("Cannot stratify without positive weighted events")
+        target = mass.sum(axis=0)/n
+        rng = np.random.default_rng(seed)
+        best, assignment = np.inf, None
+        for _ in range(512):
+            candidate = rng.permutation(np.arange(len(labels)) % n)
+            totals = np.zeros((n,4))
+            np.add.at(totals, candidate, mass)
+            if np.any((totals[:,1] == 0) | (totals[:,1] == totals[:,0])):
+                continue
+            loss = np.mean((totals/target-1)**2)
+            if loss < best:
+                best, assignment = loss, candidate
+        if assignment is None:
+            raise ValueError("No two-class PSU partition found")
+        fold = assignment[idx]
+        splits = [(np.flatnonzero(fold!=k), np.flatnonzero(fold==k)) for k in range(n)]
     for tr, te in splits:
         if len(np.unique(y[tr])) < 2 or len(np.unique(y[te])) < 2:
-            raise ValueError('某折只有一个类别，请减少折数并检查 PSU 的阳性分布。')
+            raise ValueError("Both outcomes required per fold")
         if set(groups[tr]) & set(groups[te]):
-            raise ValueError('PSU overlap between folds')
+            raise ValueError("PSU overlap between folds")
     return splits
 
 
@@ -527,14 +555,14 @@ def main():
     print(f"{audit['status']} | n={len(y)}, positive={y.sum()}, weight={audit['weight_column']}", flush=True)
     print('排除记录：' + json.dumps(audit['exclusions_in_order'], ensure_ascii=False), flush=True)
     print('输入CSV/XPT只读；关键字段已逐人核对；统一入排规则见本文件build_cohort()，详细限制见data_audit.json。', flush=True)
-    outer = make_splits(y, groups, args.outer_folds, args.seed)
+    outer = make_splits(y, groups, args.outer_folds, args.seed, w, args.legacy_splits)
     rows, predictions = [], []
     for fold, (tr, te) in enumerate(outer, start=1):
         print(f'外层 {fold}/{len(outer)}；训练阳性 {y[tr].sum()}，测试阳性 {y[te].sum()}', flush=True)
         Xtr = X.iloc[tr].reset_index(drop=True)
         yt, wt = y[tr], w[tr]
         reference_risk = float(np.average(yt, weights=wt))
-        inner = make_splits(yt, groups[tr], args.inner_folds, args.seed + fold)
+        inner = make_splits(yt, groups[tr], args.inner_folds, args.seed + fold, wt, args.legacy_splits)
         # 相同内部划分与预处理供所有模型共享，绝不使用外层测试信息。
         prepared = []
         for it, iv in inner:

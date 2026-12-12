@@ -37,7 +37,11 @@ if (!file.exists(DATA) || !file.exists(MEMBERSHIP)) stop("Analysis data or cohor
 # Restore all positive-weight GHB records before the survey subset.
 bridge <- tempfile(fileext = ".csv")
 python <- Sys.getenv("NHANES_PYTHON", unset = "python")
-status <- system2(python, shQuote(c(file.path(HERE, "survey_input.py"), DATA, MEMBERSHIP, bridge)))
+# R can prepend its system library paths to LD_LIBRARY_PATH. Keep Python
+# bound to its own libpython on Linux, especially in virtual environments.
+python_env <- if (Sys.info()[["sysname"]] == "Linux")
+  paste0("LD_LIBRARY_PATH=", shQuote(Sys.getenv("NHANES_PYTHON_LIBS", unset = ""))) else character()
+status <- system2(python, shQuote(c(file.path(HERE, "survey_input.py"), DATA, MEMBERSHIP, bridge)), env = python_env)
 if (status != 0L || !file.exists(bridge)) stop("Source or cohort verification failed.")
 d <- read.csv(bridge)
 unlink(bridge)

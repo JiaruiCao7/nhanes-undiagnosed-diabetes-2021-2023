@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "results/audit"
 
 
-def run(seed, sensitivity):
+def run(seed, sensitivity, legacy=False):
     with tempfile.TemporaryDirectory() as tmp:
         cmd = [
             sys.executable,
@@ -24,6 +24,8 @@ def run(seed, sensitivity):
             "--output",
             tmp,
         ]
+        if legacy:
+            cmd.append("--legacy-splits")
         if sensitivity:
             cmd.append("--routing-sensitivity")
         subprocess.run(
@@ -78,6 +80,7 @@ def main():
         for seed in seeds:
             result = run(seed, mode == "routing")
             rows.append(result.assign(cohort=mode, seed=seed))
+    rows.append(run(2026,False,True).assign(cohort="legacy_split",seed=2026))
     pd.concat(rows).to_csv(DEST / "repeat.csv", float_format="%.10g", index=False)
 
 
