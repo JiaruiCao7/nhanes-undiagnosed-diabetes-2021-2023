@@ -8,6 +8,8 @@ When I revisited the analysis, I wanted to check one detail. If XGBoost ranked f
 
 **The ranking changed.** Random forest had the highest mean fold AP in two repeats and XGBoost in three. Across the five repeats, their averages differed by 0.0016. Logistic regression had the highest mean ROC-AUC and precision. At the chosen operating points, only about 5–6% of the people flagged by each model met the HbA1c criterion after weighting.
 
+[Ten-page report](docs/nhanes_screening.pdf) · [Read on GitHub](docs/nhanes_screening.md)
+
 [Audit and corrections](docs/audit.md) · [Five-repeat summary](results/audit/summary.csv) · [All runs](results/audit/repeat.csv) · [Survey results](results/aim2/Table_Aim2_final.csv)
 
 ![Average precision across five seeds. Random forest and XGBoost exchange the lead on mean fold AP. Pooled AP gives a different ordering.](results/audit/stability.svg)
